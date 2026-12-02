@@ -1085,6 +1085,9 @@ func (w *window) IsAlwaysOnTop() bool {
 }
 
 func (w *window) Show() {
+	if inputRegionSync != nil {
+		defer inputRegionSync(w)
+	}
 	if w.popover != 0 {
 		w.showPopover()
 		return
@@ -1375,6 +1378,9 @@ func (w *window) dismissFlyout() {
 }
 
 func (w *window) ShowInactive() {
+	if inputRegionSync != nil {
+		defer inputRegionSync(w)
+	}
 	if w.popover != 0 {
 		w.showPopover()
 		return
@@ -1391,6 +1397,9 @@ func (w *window) ShowInactive() {
 }
 
 func (w *window) Hide() {
+	if inputRegionSync != nil {
+		defer inputRegionSync(w)
+	}
 	if w.popover != 0 {
 		w.hidePopover()
 		return
@@ -2717,6 +2726,9 @@ func registerWindowClasses() {
 			method("windowDidMiniaturize:", func(self id, _ objc.SEL, n id) {
 				if w := b().windowFor(self); w != nil {
 					w.hideChildren()
+					if inputRegionSync != nil {
+						inputRegionSync(w)
+					}
 					w.h.Minimized()
 				}
 			}),
@@ -2724,6 +2736,9 @@ func registerWindowClasses() {
 				if w := b().windowFor(self); w != nil {
 					w.hidMiniaturized = false
 					w.orderChildrenLater()
+					if inputRegionSync != nil {
+						inputRegionSync(w)
+					}
 					w.h.Restored()
 				}
 			}),
