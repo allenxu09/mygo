@@ -44,11 +44,12 @@ var (
 	regionGlobal, regionLocal           id
 	regionMovedGlobal, regionMovedLocal objc.Block
 	regionBlocksMade                    bool
-	// inputRegionMoved is (*window).followPointer, inputRegionSync
-	// (*window).syncInputRegion and inputRegionClosed (*window).closeInputRegion
-	// once the app set an input region, for what every app has (the window's
-	// delegate, visibility changes, cleanup and SetIgnoreMouseEvents) to call.
-	inputRegionMoved, inputRegionSync, inputRegionClosed func(w *window)
+	// inputRegionMoved is (*window).followPointer, inputRegionShown
+	// (*window).syncInputRegion and inputRegionClosed
+	// (*window).closeInputRegion once the app set an input region, for what
+	// every app has, the window's delegate, Show, cleanup and
+	// SetIgnoreMouseEvents, to call.
+	inputRegionMoved, inputRegionShown, inputRegionClosed func(w *window)
 )
 
 // regionTracking is the options of the tracking area that asks for the
@@ -62,13 +63,13 @@ func (w *window) SetIgnoreMouseEvents(v bool) {
 	w.ignoreMouse = v
 	w.ignoring = v
 	send(w.win, "setIgnoresMouseEvents:", boolArg(v))
-	if inputRegionSync != nil {
-		inputRegionSync(w) // false gives the region back the mouse; true can stop the monitors
+	if inputRegionShown != nil {
+		inputRegionShown(w) // false gives the region back the mouse
 	}
 }
 
 func (w *window) SetInputRegion(region []platform.Rect) {
-	inputRegionMoved, inputRegionSync, inputRegionClosed = (*window).followPointer, (*window).syncInputRegion, (*window).closeInputRegion
+	inputRegionMoved, inputRegionShown, inputRegionClosed = (*window).followPointer, (*window).syncInputRegion, (*window).closeInputRegion
 	had := w.inputRegion != nil
 	w.inputRegion = region
 	switch {
@@ -88,25 +89,8 @@ func (w *window) SetInputRegion(region []platform.Rect) {
 	w.syncInputRegion()
 }
 
-// inputRegionEligible reports whether a window in the given state can take
-// mouse input through its input region.
-func inputRegionEligible(closed, ignoreMouse, hasRegion, visible, minimized bool) bool {
-	return !closed && !ignoreMouse && hasRegion && visible && !minimized
-}
-
-// inputRegionActive reports whether w can currently take mouse input through
-// its input region. Hidden, minimized, or ignore-mouse windows need neither
-// hit testing nor global pointer monitors.
-func (w *window) inputRegionActive() bool {
-	if w.closed || w.ignoreMouse || w.inputRegion == nil || w.win == 0 {
-		return false
-	}
-	return inputRegionEligible(w.closed, w.ignoreMouse, true, sendBool(w.win, "isVisible"), sendBool(w.win, "isMiniaturized"))
-}
-
-// syncInputRegion reconciles the global/local pointer monitors with the
-// visibility and ignore-mouse state of windows that have input regions, and
-// updates hit testing immediately if w is active.
+// syncInputRegion has the monitors watch the pointer, or not, as w shows
+// or hides, and w follow it.
 func (w *window) syncInputRegion() {
 	w.b.watchInputRegions()
 	w.followPointer()
@@ -134,7 +118,7 @@ func (w *window) closeInputRegion() {
 // followPointer lets the mouse through a window with an input region, or
 // has it take the mouse, as the pointer is outside the region or in it.
 func (w *window) followPointer() {
-	if !w.inputRegionActive() {
+	if w.closed || w.ignoreMouse || w.inputRegion == nil {
 		return
 	}
 	p := msgPoint(class("NSEvent"), sel("mouseLocation"))
@@ -148,13 +132,14 @@ func (w *window) followPointer() {
 	}
 }
 
-// watchInputRegions has the monitors watch the pointer while at least one
-// window with an input region is visible, unminimized, and accepting mouse
-// events, and removes them otherwise.
+// watchInputRegions has the monitors watch the pointer while a window with
+// an input region shows and takes the mouse, and removes them otherwise:
+// the global monitor wakes the app at each move of the pointer over other
+// apps.
 func (b *Backend) watchInputRegions() {
 	regions := false
 	for _, w := range b.byNSWindow {
-		if w.inputRegionActive() {
+		if w.inputRegion != nil && !w.ignoreMouse && w.onScreen() {
 			regions = true
 			break
 		}

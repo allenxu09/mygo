@@ -137,6 +137,7 @@ func TestTrayDeduplicatesSetters(t *testing.T) {
 	calls := indicatorCalls(t)
 	b, tr := testTray(t)
 	b.watcherChanged(true)
+	*calls = nil
 	img := pngImage(t)
 
 	if err := tr.SetImage(img, true); err != nil {

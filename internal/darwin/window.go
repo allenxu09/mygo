@@ -1085,8 +1085,8 @@ func (w *window) IsAlwaysOnTop() bool {
 }
 
 func (w *window) Show() {
-	if inputRegionSync != nil {
-		defer inputRegionSync(w)
+	if inputRegionShown != nil {
+		defer inputRegionShown(w)
 	}
 	if w.popover != 0 {
 		w.showPopover()
@@ -1378,8 +1378,8 @@ func (w *window) dismissFlyout() {
 }
 
 func (w *window) ShowInactive() {
-	if inputRegionSync != nil {
-		defer inputRegionSync(w)
+	if inputRegionShown != nil {
+		defer inputRegionShown(w)
 	}
 	if w.popover != 0 {
 		w.showPopover()
@@ -1397,8 +1397,8 @@ func (w *window) ShowInactive() {
 }
 
 func (w *window) Hide() {
-	if inputRegionSync != nil {
-		defer inputRegionSync(w)
+	if inputRegionShown != nil {
+		defer inputRegionShown(w)
 	}
 	if w.popover != 0 {
 		w.hidePopover()
@@ -2709,7 +2709,13 @@ func registerWindowClasses() {
 				}
 			}),
 			method("windowDidChangeOcclusionState:", func(self id, _ objc.SEL, n id) {
-				if w := b().windowFor(self); w != nil && w.surface != nil {
+				w := b().windowFor(self)
+				if w != nil && inputRegionShown != nil {
+					// The window was ordered in or out, by Show and Hide,
+					// with its parent, (de)miniaturized or with the app.
+					inputRegionShown(w)
+				}
+				if w != nil && w.surface != nil {
 					if w.popover != 0 {
 						// Its popover's window, from the notification
 						// center (adoptPopoverWindow).
@@ -2726,9 +2732,6 @@ func registerWindowClasses() {
 			method("windowDidMiniaturize:", func(self id, _ objc.SEL, n id) {
 				if w := b().windowFor(self); w != nil {
 					w.hideChildren()
-					if inputRegionSync != nil {
-						inputRegionSync(w)
-					}
 					w.h.Minimized()
 				}
 			}),
@@ -2736,9 +2739,6 @@ func registerWindowClasses() {
 				if w := b().windowFor(self); w != nil {
 					w.hidMiniaturized = false
 					w.orderChildrenLater()
-					if inputRegionSync != nil {
-						inputRegionSync(w)
-					}
 					w.h.Restored()
 				}
 			}),

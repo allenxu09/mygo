@@ -26,30 +26,12 @@ type nativeItem struct {
 
 const ownerAppMenu = 0
 
-type lazySubmenu struct {
-	b     *Backend
-	m     *platform.Menu
-	owner int
-}
-
 var (
 	menuOwners = 1
 	itemsByID  = map[int][]nativeItem{}
 	// menuHighlightDelegate is kept here: NSMenu holds its delegate weakly.
 	menuHighlightDelegate id
-	// Lazy tray menu hooks are linked by NewTray so apps without a tray
-	// link none of the lazy tray menu machinery.
-	onMenuNeedsUpdate func(menu id)
-	onMenuWillOpen    func(menu id)
-	onMenuDidClose    func(menu id)
-	onDropLazyOwner   func(owner int)
-	onUpdateLazyItem  func(it *platform.MenuItem)
-	isClosedLazyOwner func(owner int) bool
-	registerLazySub   func(sub id, b *Backend, m *platform.Menu, owner int)
-	lazyTrayMenus     map[id]*tray
-	lazyTrayOwners    map[int]*tray
-	lazySubmenus      map[id]lazySubmenu
-	nativeRoleSel     = map[string]string{
+	nativeRoleSel         = map[string]string{
 		"undo":               "undo:",
 		"redo":               "redo:",
 		"cut":                "cut:",
@@ -89,9 +71,6 @@ func track(owner, itemID int, item id) {
 }
 
 func dropOwner(owner int) {
-	if onDropLazyOwner != nil {
-		onDropLazyOwner(owner)
-	}
 	for itemID, list := range itemsByID {
 		kept := list[:0]
 		for _, n := range list {
@@ -188,15 +167,14 @@ func registerMenuTarget() {
 	// NSMenu keeps key events in its tracking loop: it highlights the item
 	// itself, so the view follows the highlight from the menu's delegate
 	// whether the mouse or the keyboard moved it.
+	//
+	// It builds a tray's menu too, from the menu the app set last, as AppKit
+	// is about to show it (menuNeedsUpdate:), and frees its items once it
+	// closed (trayMenus).
 	classDef("MyGoMenuHighlight", "NSObject", nil, []objc.MethodDef{
 		method("menuNeedsUpdate:", func(self id, _ objc.SEL, menu id) {
-			if onMenuNeedsUpdate != nil {
-				onMenuNeedsUpdate(menu)
-			}
-		}),
-		method("menuWillOpen:", func(self id, _ objc.SEL, menu id) {
-			if onMenuWillOpen != nil {
-				onMenuWillOpen(menu)
+			if t := trayMenus[menu]; t != nil {
+				t.fillMenu()
 			}
 		}),
 		method("menu:willHighlightItem:", func(self id, _ objc.SEL, menu, item id) {
@@ -204,8 +182,14 @@ func registerMenuTarget() {
 		}),
 		method("menuDidClose:", func(self id, _ objc.SEL, menu id) {
 			highlightKeepOpenViews(menu, 0)
-			if onMenuDidClose != nil {
-				onMenuDidClose(menu)
+			if t := trayMenus[menu]; t != nil {
+				// AppKit sends the chosen item's action after this.
+				fills := t.fills
+				t.b.post(func() {
+					if t.fills == fills { // it didn't open again
+						t.freeMenu()
+					}
+				})
 			}
 		}),
 	})
@@ -332,11 +316,12 @@ type menuMetrics struct {
 // buildMenu creates an autoreleased NSMenu.
 func (b *Backend) buildMenu(m *platform.Menu, title string, owner int) id {
 	menu := autorelease(send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString(title))))
-	b.populateMenu(menu, m, owner, false)
+	b.fillMenu(menu, m, owner)
 	return menu
 }
 
-func (b *Backend) populateMenu(menu id, m *platform.Menu, owner int, lazySub bool) {
+// fillMenu adds the items of m to the empty menu.
+func (b *Backend) fillMenu(menu id, m *platform.Menu, owner int) {
 	send(menu, "setAutoenablesItems:", boolArg(slices.ContainsFunc(m.Items, validatesItem)))
 	badgeStart, badgeWidth := badgeColumn(m)
 	keepOpenStart, keepOpenWidth, keepOpenView, keepOpenLabelX := keepOpenMetrics(m)
@@ -345,15 +330,14 @@ func (b *Backend) populateMenu(menu id, m *platform.Menu, owner int, lazySub boo
 		keepOpenStart: keepOpenStart, keepOpenWidth: keepOpenWidth,
 		keepOpenView: keepOpenView, keepOpenLabelX: keepOpenLabelX,
 	}
+	// NSMenu sizes itself from its titles, which a view replaces: without
+	// this, it cuts the right of the views off. A tray's menu, filled again
+	// at each opening, may have had views before.
+	msgSetFloat(menu, sel("setMinimumWidth:"), keepOpenView)
 	if keepOpenView > 0 {
-		// NSMenu sizes itself from its titles, which a view replaces: without
-		// this, it cuts the right of the views off.
-		msgSetFloat(menu, sel("setMinimumWidth:"), keepOpenView)
 		if menuHighlightDelegate != 0 {
 			send(menu, "setDelegate:", uintptr(menuHighlightDelegate))
 		}
-	} else {
-		msgSetFloat(menu, sel("setMinimumWidth:"), 0)
 	}
 	for _, it := range m.Items {
 		if it.Type == platform.MenuItemSeparator {
@@ -363,12 +347,12 @@ func (b *Backend) populateMenu(menu id, m *platform.Menu, owner int, lazySub boo
 			track(owner, it.ID, item)
 			continue
 		}
-		item := b.buildItem(it, owner, metrics, lazySub)
+		item := b.buildItem(it, owner, metrics)
 		send(menu, "addItem:", uintptr(item))
 		if it.Role == "zoomIn" {
 			// Also accept Cmd+= (no shift) like other macOS apps, while the
 			// item keeps the shortcut of its role (zoomInTwinAccelerator).
-			alt := b.buildItem(&platform.MenuItem{ID: it.ID, Label: it.Label, Role: it.Role, Accelerator: zoomInTwinAccelerator(it.Accelerator), Enabled: it.Enabled}, owner, menuMetrics{}, false)
+			alt := b.buildItem(&platform.MenuItem{ID: it.ID, Label: it.Label, Role: it.Role, Accelerator: zoomInTwinAccelerator(it.Accelerator), Enabled: it.Enabled}, owner, menuMetrics{})
 			send(alt, "setHidden:", 1)
 			if respondsTo(alt, "setAllowsKeyEquivalentWhenHidden:") {
 				send(alt, "setAllowsKeyEquivalentWhenHidden:", 1)
@@ -389,7 +373,7 @@ func zoomInTwinAccelerator(acc string) string {
 	return ""
 }
 
-func (b *Backend) buildItem(it *platform.MenuItem, owner int, metrics menuMetrics, lazySub bool) id {
+func (b *Backend) buildItem(it *platform.MenuItem, owner int, metrics menuMetrics) id {
 	action := sel("mygoMenuItemClicked:")
 	target := b.menuTarget
 	if s, ok := nativeRoleSel[it.Role]; ok {
@@ -424,14 +408,7 @@ func (b *Backend) buildItem(it *platform.MenuItem, owner int, metrics menuMetric
 		setItemTitleStyled(item, itemTitle(it), itemBadge(it), tab, it.BadgeAlign, st)
 	}
 	if it.Submenu != nil {
-		var sub id
-		if lazySub && it.Role == "" && menuHighlightDelegate != 0 && registerLazySub != nil {
-			sub = autorelease(send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString(it.Label))))
-			send(sub, "setDelegate:", uintptr(menuHighlightDelegate))
-			registerLazySub(sub, b, it.Submenu, owner)
-		} else {
-			sub = b.buildMenu(it.Submenu, it.Label, owner)
-		}
+		sub := b.buildMenu(it.Submenu, it.Label, owner)
 		send(item, "setSubmenu:", uintptr(sub))
 		switch it.Role {
 		case "services":
@@ -1415,31 +1392,13 @@ func iconImage(ic *platform.MenuIcon) id {
 }
 
 func (b *Backend) UpdateMenuItem(it *platform.MenuItem) {
-	if onUpdateLazyItem != nil {
-		onUpdateLazyItem(it)
-	}
-	list := itemsByID[it.ID]
-	if len(list) == 0 {
-		return
-	}
-	if isClosedLazyOwner != nil {
-		anyOpen := false
-		for _, n := range list {
-			if !isClosedLazyOwner(n.owner) {
-				anyOpen = true
-				break
-			}
-		}
-		if !anyOpen {
-			return
-		}
+	// A tray's menu is built from the menu kept as it opens.
+	for _, t := range b.trays {
+		t.menu.Apply(it)
 	}
 	withPool(func() {
 		key, mods := keyEquivalent(it.Accelerator)
-		for _, n := range list {
-			if isClosedLazyOwner != nil && isClosedLazyOwner(n.owner) {
-				continue
-			}
+		for _, n := range itemsByID[it.ID] {
 			// The hidden Cmd+= twin of "Zoom In" follows the enabled state,
 			// and has Cmd+= only while the item has its role's shortcut.
 			if it.Role == "zoomIn" && sendBool(n.item, "isHidden") && respondsTo(n.item, "allowsKeyEquivalentWhenHidden") &&
@@ -1591,14 +1550,15 @@ type tray struct {
 	item   id
 	button id
 	owner  int
-	// lazyMenu defers constructing NSMenuItem/NSView trees until AppKit calls
-	// menuNeedsUpdate: right before showing the tray menu.
-	lazyMenu    id
-	pendingMenu *platform.Menu
-	pendingByID map[int][]*platform.MenuItem
-	menuDirty   bool
-	menuOpen    bool
-	hydrated    bool
+	// menu is the menu the app set (SetMenu), kept up to date
+	// (UpdateMenuItem), and nsMenu the status item's NSMenu, which has items
+	// only while it shows: menuNeedsUpdate: builds them from menu, and they
+	// are freed once it closed, as Windows builds a tray's menu as it opens.
+	// A menu that doesn't show costs nothing to set or update. fills counts
+	// the times it was built.
+	menu   *platform.Menu
+	nsMenu id
+	fills  int
 	// autosave is the item's autosave name (SetID), under which macOS
 	// keeps its place in the menu bar.
 	autosave string
@@ -1606,99 +1566,18 @@ type tray struct {
 	dark bool
 	// mono draws the title in the monospaced font (SetTitleMonospaced).
 	mono bool
-	// Cached values for no-op deduplication so periodic refreshes do not
-	// allocate AppKit objects or trigger redundant status bar updates.
-	title         string
-	titleSet      bool
-	tip           string
-	tipSet        bool
-	image         []byte
-	imageTemplate bool
-	imageSet      bool
+	// image, title and tip are what the button shows, the setters doing
+	// nothing when given them again: apps refresh them on a timer.
+	image             []byte
+	template, imageOK bool
+	title, tip        string
+	titleOK, tipOK    bool
 	// clicked is where on screen the copy of the item that the user last
 	// clicked is, and of the frame the item's window had then. macOS 26
 	// shows a menu bar item on each display from one window, which is on
 	// one of them, or out of sight on a display whose menu bar has no room
 	// for it; the copies share its size. Zero until a click.
 	clicked, of NSRect
-}
-
-func initLazyTrayHooks() {
-	if onMenuNeedsUpdate != nil {
-		return
-	}
-	lazyTrayMenus = map[id]*tray{}
-	lazyTrayOwners = map[int]*tray{}
-	lazySubmenus = map[id]lazySubmenu{}
-	onMenuNeedsUpdate = hydrateLazyMenu
-	onMenuWillOpen = func(menu id) {
-		if t := lazyTrayMenus[menu]; t != nil {
-			t.menuOpen = true
-		}
-	}
-	onMenuDidClose = func(menu id) {
-		if t := lazyTrayMenus[menu]; t != nil {
-			t.menuOpen = false
-		}
-	}
-	onDropLazyOwner = func(owner int) {
-		for sm, entry := range lazySubmenus {
-			if entry.owner == owner {
-				delete(lazySubmenus, sm)
-			}
-		}
-	}
-	onUpdateLazyItem = updateLazyMenuItem
-	isClosedLazyOwner = func(owner int) bool {
-		t := lazyTrayOwners[owner]
-		return t != nil && !t.menuOpen
-	}
-	registerLazySub = func(sub id, b *Backend, m *platform.Menu, owner int) {
-		lazySubmenus[sub] = lazySubmenu{b: b, m: m, owner: owner}
-	}
-}
-
-func hydrateLazyMenu(menu id) {
-	if t := lazyTrayMenus[menu]; t != nil {
-		t.hydrateMenu()
-		return
-	}
-	if sub, ok := lazySubmenus[menu]; ok {
-		delete(lazySubmenus, menu)
-		withPool(func() {
-			send(menu, "removeAllItems")
-			sub.b.populateMenu(menu, sub.m, sub.owner, false)
-		})
-	}
-}
-
-func indexPendingMenu(m *platform.Menu, dst map[int][]*platform.MenuItem) {
-	if m == nil {
-		return
-	}
-	for _, it := range m.Items {
-		dst[it.ID] = append(dst[it.ID], it)
-		if it.Submenu != nil {
-			indexPendingMenu(it.Submenu, dst)
-		}
-	}
-}
-
-func updateLazyMenuItem(it *platform.MenuItem) {
-	for _, t := range lazyTrayOwners {
-		matches := t.pendingByID[it.ID]
-		if len(matches) == 0 {
-			continue
-		}
-		for _, dst := range matches {
-			sub := dst.Submenu
-			*dst = *it
-			dst.Submenu = sub
-		}
-		if !t.menuOpen {
-			t.menuDirty = true
-		}
-	}
 }
 
 // secondaryClick reports whether a click on a status item, ending with an
@@ -1745,15 +1624,17 @@ func registerTrayTarget() {
 	})
 }
 
-var trayTarget id
+var (
+	trayTarget id
+	// trayMenus is the trays by the NSMenu of their status item.
+	trayMenus = map[id]*tray{}
+)
 
 func (b *Backend) NewTray(_ string, h platform.TrayHandler) (platform.Tray, error) {
-	initLazyTrayHooks()
 	if trayTarget == 0 {
 		trayTarget = alloc("MyGoTrayTarget")
 	}
 	t := &tray{b: b, h: h, owner: newOwner()}
-	lazyTrayOwners[t.owner] = t
 	withPool(func() {
 		bar := send(class("NSStatusBar"), "systemStatusBar")
 		t.item = retain(msgFloatID(bar, sel("statusItemWithLength:"), -1)) // NSVariableStatusItemLength
@@ -1793,7 +1674,7 @@ func (t *tray) SetID(name string) {
 }
 
 func (t *tray) SetImage(png []byte, template bool) error {
-	if t.imageSet && t.imageTemplate == template && bytes.Equal(t.image, png) {
+	if t.imageOK && t.template == template && bytes.Equal(t.image, png) {
 		return nil
 	}
 	var err error
@@ -1811,11 +1692,7 @@ func (t *tray) SetImage(png []byte, template bool) error {
 		send(img, "setTemplate:", boolArg(template))
 		send(t.button, "setImage:", uintptr(img))
 	})
-	if err == nil {
-		t.image = bytes.Clone(png)
-		t.imageTemplate = template
-		t.imageSet = true
-	}
+	t.image, t.template, t.imageOK = bytes.Clone(png), template, err == nil
 	return err
 }
 
@@ -1825,11 +1702,10 @@ func (t *tray) SetTitle(title string) {
 	if t.mono {
 		title = strings.ReplaceAll(title, "\u2007", " ")
 	}
-	if t.titleSet && title == t.title {
+	if t.titleOK && t.title == title {
 		return
 	}
-	t.title = title
-	t.titleSet = true
+	t.title, t.titleOK = title, true
 	withPool(func() { send(t.button, "setTitle:", uintptr(nsString(title))) })
 }
 
@@ -1839,8 +1715,7 @@ func (t *tray) SetTitleMonospaced(on bool) {
 	if on == t.mono {
 		return
 	}
-	t.mono = on
-	t.titleSet = false
+	t.mono, t.titleOK = on, false
 	withPool(t.setTitleFont)
 }
 
@@ -1863,89 +1738,56 @@ func (t *tray) setTitleFont() {
 }
 
 func (t *tray) SetToolTip(tip string) {
-	if t.tipSet && tip == t.tip {
+	if t.tipOK && t.tip == tip {
 		return
 	}
-	t.tip = tip
-	t.tipSet = true
+	t.tip, t.tipOK = tip, true
 	withPool(func() { send(t.button, "setToolTip:", uintptr(nsString(tip))) })
 }
 
-func (t *tray) hydrateMenu() {
-	if !t.menuDirty || t.lazyMenu == 0 {
-		return
+// SetMenu keeps the menu to build as it opens. A menu that shows keeps
+// its items until it closes: an item's handler, which may set the menu,
+// runs while its view handles the click (KeepOpen).
+func (t *tray) SetMenu(m *platform.Menu) {
+	t.menu = m
+	switch {
+	case m == nil && t.nsMenu != 0:
+		withPool(func() {
+			send(t.item, "setMenu:", 0)
+			t.freeMenu()
+		})
+		delete(trayMenus, t.nsMenu)
+		release(t.nsMenu)
+		t.nsMenu = 0
+	case m != nil && t.nsMenu == 0:
+		withPool(func() {
+			t.nsMenu = send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString("")))
+			send(t.nsMenu, "setDelegate:", uintptr(menuHighlightDelegate))
+			send(t.item, "setMenu:", uintptr(t.nsMenu))
+		})
+		trayMenus[t.nsMenu] = t
 	}
-	t.menuDirty = false
+}
+
+// fillMenu gives the status item's menu the items of the menu kept, as
+// AppKit is about to show it.
+func (t *tray) fillMenu() {
+	t.fills++
 	withPool(func() {
-		dropOwner(t.owner)
-		send(t.lazyMenu, "removeAllItems")
-		if t.pendingMenu != nil {
-			t.b.populateMenu(t.lazyMenu, t.pendingMenu, t.owner, true)
-			t.hydrated = true
-		} else {
-			t.hydrated = false
+		t.freeMenu()
+		if t.menu != nil {
+			t.b.fillMenu(t.nsMenu, t.menu, t.owner)
 		}
 	})
 }
 
-func (t *tray) SetMenu(m *platform.Menu) {
-	if m == nil {
-		t.pendingMenu = nil
-		t.pendingByID = nil
-		t.menuDirty = false
-		t.hydrated = false
-		withPool(func() {
-			dropOwner(t.owner)
-			if t.lazyMenu != 0 {
-				delete(lazyTrayMenus, t.lazyMenu)
-				if t.item != 0 {
-					send(t.item, "setMenu:", 0)
-				}
-				release(t.lazyMenu)
-				t.lazyMenu = 0
-			} else if t.item != 0 {
-				send(t.item, "setMenu:", 0)
-			}
-		})
+// freeMenu removes the items of the status item's menu.
+func (t *tray) freeMenu() {
+	if t.nsMenu == 0 {
 		return
 	}
-	if menuHighlightDelegate == 0 {
-		t.pendingMenu = nil
-		t.pendingByID = nil
-		withPool(func() {
-			dropOwner(t.owner)
-			if t.item != 0 {
-				send(t.item, "setMenu:", uintptr(t.b.buildMenu(m, "", t.owner)))
-			}
-		})
-		return
-	}
-	if t.lazyMenu == 0 {
-		withPool(func() {
-			menu := retain(send(send(class("NSMenu"), "alloc"), "initWithTitle:", uintptr(nsString(""))))
-			send(menu, "setDelegate:", uintptr(menuHighlightDelegate))
-			t.lazyMenu = menu
-			lazyTrayMenus[menu] = t
-			if t.item != 0 {
-				send(t.item, "setMenu:", uintptr(menu))
-			}
-		})
-	} else if !t.menuOpen && t.hydrated {
-		// Release old NSMenuItems/NSViews once after close so stale views do
-		// not linger while the menu stays closed.
-		t.hydrated = false
-		withPool(func() {
-			dropOwner(t.owner)
-			send(t.lazyMenu, "removeAllItems")
-		})
-	}
-	t.pendingMenu = m
-	t.pendingByID = map[int][]*platform.MenuItem{}
-	indexPendingMenu(m, t.pendingByID)
-	t.menuDirty = true
-	if t.menuOpen {
-		t.hydrateMenu()
-	}
+	dropOwner(t.owner)
+	send(t.nsMenu, "removeAllItems")
 }
 
 // SetActivatable does nothing: AppKit reports its clicks itself.
@@ -2039,7 +1881,6 @@ func (t *tray) Destroy() {
 		return
 	}
 	delete(t.b.trays, t.button)
-	delete(lazyTrayOwners, t.owner)
 	// Removing a status item deletes the place the user dragged it to with
 	// ⌘ ("NSStatusItem Preferred Position <name>" in the app's defaults),
 	// and freeing it deletes it again: an app that removes its icon as it
@@ -2052,17 +1893,8 @@ func (t *tray) Destroy() {
 			pos = retain(send(send(class("NSUserDefaults"), "standardUserDefaults"), "objectForKey:", uintptr(key)))
 		}
 		send(t.button, "removeObserver:forKeyPath:", uintptr(trayTarget), uintptr(nsString("effectiveAppearance")))
+		t.SetMenu(nil)
 		dropOwner(t.owner)
-		if t.lazyMenu != 0 {
-			delete(lazyTrayMenus, t.lazyMenu)
-			release(t.lazyMenu)
-			t.lazyMenu = 0
-		}
-		t.pendingMenu = nil
-		t.pendingByID = nil
-		t.menuDirty = false
-		t.menuOpen = false
-		t.hydrated = false
 		send(send(class("NSStatusBar"), "systemStatusBar"), "removeStatusItem:", uintptr(t.item))
 		release(t.item)
 	})
